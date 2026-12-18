@@ -112,8 +112,10 @@ TEST(Parity, SpecialLines) {
 TEST(Parity, QuantizedGrid) { ExpectParity(QuantizedGrid(6), "quantized"); }
 TEST(Parity, OutOfRange) { ExpectParity(OutOfRange(), "out-of-range"); }
 
-// NaN/inf: s2 computes NaN xyz, which XYZtoFaceUV sends to face 2 and
-// STtoIJ clamps to i = j = 0. We match that rather than reject the input.
+// NaN/inf: s2 produces NaN in some of x, y, z. Every comparison with NaN is
+// false, so the face argmax falls through to z (face 2 or 5), NaN u/v reach
+// STtoIJ, and !(s > 0) clamps them to 0. We match that rather than reject the
+// input.
 TEST(Parity, NonFinite) { ExpectParity(NonFinite(), "non-finite"); }
 
 // Small and odd sizes, unaligned starts and block boundaries exercise the
