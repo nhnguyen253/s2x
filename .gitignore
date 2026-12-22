@@ -1,5 +1,5 @@
 # Build output and local environments
-build/
+build*/
 venv/
 .venv/
 __pycache__/
@@ -14,3 +14,7 @@ __pycache__/
 # clangd
 compile_commands.json
 .cache/
+
+# Third-party source builds (e.g. s2geometry for the reference)
+.deps/
+data/

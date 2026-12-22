@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -139,7 +140,12 @@ void BM_SortIds(benchmark::State& state) {
   SetCounters(state, n);
 }
 
-void Sizes(benchmark::Benchmark* b) {
+// Google Benchmark moved its Benchmark class from benchmark::internal to
+// benchmark in 1.9; take the type from RegisterBenchmark so both work.
+using BenchmarkT = std::remove_pointer_t<decltype(benchmark::RegisterBenchmark(
+    "", static_cast<void (*)(benchmark::State&)>(nullptr)))>;
+
+void Sizes(BenchmarkT* b) {
   for (int64_t dist : {0, 1})
     for (int64_t n : {int64_t{1} << 20, int64_t{20000000}}) b->Args({n, dist});
   b->ArgNames({"n", "dist"})->Unit(benchmark::kMillisecond)->UseRealTime();

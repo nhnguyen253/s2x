@@ -11,7 +11,7 @@ Contents:
    - Bit-exactness: D6–D9
    - SIMD kernel: D10–D15
    - Testing: D16–D20
-   - Benchmarking: D21–D24
+   - Benchmarking: D21–D24, D26
    - Repository: D25
 4. [Workflow: checking the compiled code](#4-workflow-checking-the-compiled-code)
 5. [How it was verified](#5-how-it-was-verified)
@@ -135,6 +135,21 @@ Each entry has the same layout: **Decision** / **Alternatives** / **Tradeoffs** 
 
 ### Bit-exactness
 
+**What "bit-exact" means here.** s2x matches *the reference as compiled and run on the same platform*, not the s2geometry source in the abstract. The source does not fix the bits on its own:
+- **The math library decides sin/cos.** Neither C nor C++ requires `sin`/`cos` to be correctly rounded. Apple's libm, glibc and others can disagree in the last bit for some inputs. One bit is enough to move a point that sits on a cell boundary into the neighbouring leaf cell.
+- **The compiler decides which routine is called.** On this Mac, Apple clang turned the source's separate `sin()`/`cos()` into one `__sincos_stret` call (D8). A different compiler, different flags or a different OS can make another choice.
+- **What does not vary:** everything after the trig step. s2geometry turns FMA off in its own headers (D7), so the projection and Hilbert steps give the same bits on any conforming build.
+
+So s2geometry itself can return a different cell ID for the same boundary point on macOS/arm64 than on Linux/x86. This was measured, not just predicted (`results/2026-12-18_xplat_reference_ids.md`):
+- The same 14.2M input points were encoded by s2geometry v0.14 on macOS/arm64 (Apple libm) and on Linux/x86-64 (glibc 2.39). **57,895 (0.41%) got different cell IDs.** All of them were in the boundary and face-edge families, plus 4 integer-degree points. None of the 6M uniform or clustered points differed.
+- Example: at lat −34°, lng −45°, cos(−34°) differs by one bit between the two libraries (glibc is correctly rounded there, Apple is 0.58 ulp off). lng −45° is a face edge, so that one bit picks a different cube face.
+
+For s2x this means:
+- Parity is claimed **per platform**: the parity tests run against the reference built for the same OS, CPU architecture and math library.
+- Every new platform starts with the disassembly check in section 4.1, to see which trig routines the reference actually calls.
+- Current status: verified on macOS arm64 (Apple clang, Apple libm, NEON) and Linux x86-64 (GCC 13, glibc 2.39, AVX2): 0 mismatches against each platform's own reference.
+- `tools/ref_ids` + `tools/compare_ids.py` repeat the cross-platform comparison on any new platform.
+
 #### D6. Port the reference operation for operation, checked against its source *and* its machine code
 - **Decision:** `src/internal/stages.h` writes each stage with exactly the same operations in the same order as s2geometry v0.14. I read the v0.14 source (`s2latlng.cc`, `s2cell_id.cc`, `s2coords.h`, `s1angle.h`) and then disassembled Homebrew's compiled `libs2.dylib` to see what actually runs.
 - **Alternatives:** write "mathematically equivalent" code and rely on the tests.
@@ -171,7 +186,10 @@ Each entry has the same layout: **Decision** / **Alternatives** / **Tradeoffs** 
   - Relying on the compiler is fragile: a different optimization level, a debug build, or a code change that separates the two calls would break parity silently, at least until the tests ran.
   - Calling `__sincos` explicitly is platform-specific code.
 - **Why:** parity shouldn't depend on an optimizer decision.
-- **Caveat:** the non-Apple branch is **unverified**. On Linux, GCC and Clang may also merge into glibc's `sincos` (which can differ from separate calls). The oracle's trig calls must be checked on the x86 VM before trusting that branch.
+- **The non-Apple branch, checked on Linux x86-64 (2026-12-18):**
+  - GCC 13 merges s2's `sin`/`cos` pair in `ToPoint` into glibc `sincos`, and does the same to s2x's separate calls, so the two still match.
+  - Unlike Apple's, glibc's `sincos` is bit-identical to separate `sin`/`cos` (0 differences on 20M arguments), so the merge can't change bits on glibc, and the portable branch is safe there.
+  - Other C libraries (musl, MSVC's CRT) are still unchecked.
 
 #### D9. Hilbert lookup table generated at compile time
 - **Decision:** `hilbert_table.h` builds the 1024-entry `kLookupPos` table with a `constexpr` recursion. It is the same algorithm as s2's `InitLookupCell`, credited in a comment. The table is an `inline constexpr std::array`.
@@ -355,8 +373,11 @@ Uniform random points almost never land within an ulp of a boundary, so they pro
 - **Not handled yet:** macOS can schedule the benchmark on efficiency cores. There's no reliable way to pin to performance cores; a quiet machine is the mitigation.
 
 #### D23. The reference baseline: what it is, and how fair it is
-- **Decision (current):** both the oracle and `BM_Reference` use Homebrew's prebuilt s2geometry 0.14 bottle, linked as a shared library (`libs2.dylib`).
-- **What that build is:**
+- **Decision:** two reference builds, selected per build directory.
+  - **Stock** (`build/`): the system s2geometry 0.14. That's Homebrew's prebuilt bottle on macOS, linked as a shared library (`libs2.dylib`), or on Linux the shared Release build from `tools/build_deps.sh`.
+  - **Strong** (`build-strong/`, `-DS2X_REFERENCE_DIR=.deps/install-strong`): s2geometry 0.14 built from source by `tools/build_deps.sh --strong`: static, `-O3 -mcpu/-march=native`, LTO (ThinLTO with Apple clang, `-flto=auto` with GCC). s2x and the benchmarks are then also built with LTO, so the linker can inline the reference into the benchmark loop the same way s2x is inlined. This is the headline baseline.
+- **Strong vs stock oracle:** on both macOS and Linux, the strong build gives **bit-identical cell IDs** to the stock build on all 14.2M points of the cross-platform set, and parity is 10/10 against it. Native code generation and LTO make the reference faster but don't change its bits: FMA stays off thanks to s2's pragma, even with GCC's default `-ffp-contract=fast` and FMA available under `-march=native`, and the trig call is unchanged.
+- **The stock build, in detail:**
   - Homebrew's formula runs CMake in `Release` mode (`-O3 -DNDEBUG`) for **generic arm64**, not `-mcpu=native`.
   - It is also installed as a static `libs2.a`, but `-ls2` picks the dylib.
   - v0.14.0 is the latest release. Master has changed nothing in the encode path since then, only Python bindings and an unrelated `S1Angle` helper (checked 2026-12-18).
@@ -365,7 +386,7 @@ Uniform random points almost never land within an ulp of a boundary, so they pro
   2. **Shared library.** Each point makes out-of-line calls (`S2CellId(S2LatLng)` → `ToPoint` → `S2CellId(S2Point)` → `FromFaceIJ`) through dylib stubs, with no inlining across them. s2x is compiled into the caller with everything inlined. Some of s2x's measured gain could come from inlining, not SIMD.
   3. **Not what Google runs.** Google's internal S2 (the code the open-source repo is synced from) is built with its own toolchain: static linking, likely ThinLTO and profile-guided optimization, and on x86 servers with AVX2-era CPU flags. That build can't be reproduced exactly, but a static, native, LTO build from source is the closest public approximation.
 - **Is the oracle affected?** Mostly no: s2geometry turns off FMA itself (D7), so a native build should give the same bits. The trig call is the one thing that could change (D8), so the parity tests must be rerun against any new reference build.
-- **What an honest headline needs** (planned; see the improvement ideas). Report three comparisons, always on the same machine and compiler:
+- **What an honest headline needs.** Report three comparisons, always on the same machine and compiler:
 
   | Comparison | Question it answers |
   |---|---|
@@ -379,6 +400,21 @@ Uniform random points almost never land within an ulp of a boundary, so they pro
 #### D24. The old profiler is kept and built
 - **Decision:** `bench/profile_stages.cc`, the original single-file profiler, is kept unchanged and built by CMake as `profile_stages`.
 - **Why:** it produced the baseline numbers (31.1 ns/pt, 2026-12-15). Keeping it lets those numbers be reproduced on any machine.
+
+#### D26. End-to-end pipeline benchmark on Overture places
+- **Decision:** `bench/pipeline.cc` + `bench/run_pipeline.sh` time a whole single-threaded job on the ~99M places of an Overture Maps release: Parquet read (Apache Arrow C++) → encode (reference or s2x) → sort (cell ID, row) → count per level-13 cell → radius join (10,000 circles of 10 miles, centred on every n/K-th place, covered with `S2RegionCoverer` at max 8 cells, range scan of the sorted IDs, exact `S2Cap::Contains` check). `bench/duckdb_pipeline.py` runs the same stages, minus the join, in DuckDB with the community `geography` extension, at 1 thread and at all cores. `tools/fetch_overture.py` downloads only the place locations (~1.1 GB) into the git-ignored `data/`.
+- **Why:**
+  - A kernel speedup is only worth its share of a real job (Amdahl's law). This measures that share instead of assuming it.
+  - Real data is clustered (cities) and partly spatially ordered, unlike the uniform test points.
+  - DuckDB shows what an analyst can do today in SQL, so the s2x numbers have an outside reference point.
+- **Details and tradeoffs:**
+  - Only encode differs between the two C++ pipelines. The other stages run once per repetition on the IDs, which are verified identical (every ID compared, every run), and their time is added to both totals.
+  - Arrow C++ adds a large optional dependency (and needs C++20, set on this one target only). The alternative, pre-converting with DuckDB, would have timed the read stage in a different tool. Without Arrow, the target is skipped.
+  - One untimed warm-up repetition first: the first read of the file comes from a cold page cache (45 s vs 4 s measured).
+  - Each DuckDB stage is a `CREATE TABLE AS`, so it includes materializing its result. That is fair for a pipeline, but its encode number is not a pure kernel time.
+  - The join's parameters (count, radius, density-weighted centres) are arbitrary and decide its share of the total. They are printed in every results file.
+- **First result (provisional, loaded machine):** encode was ~15% of the reference pipeline, so a 1.35× encode speedup gave 1.07× end to end. The radius join was the largest stage (~42%), and most of its time is converting 898M candidate lat/lngs to unit vectors, which is the same trig s2x batches. Parity held on all 99M places for s2x and for DuckDB's extension.
+- **Revisit when:** multi-threaded s2x exists (compare with DuckDB at all cores), or the join's exact check is batched.
 
 ### Repository
 
@@ -463,9 +499,9 @@ Provisional stage numbers (load ~46, so treat them as rough): trig 13–15 ns/pt
 1. **No quiet-machine benchmark yet.** Every number above is provisional.
 2. **Trig is still scalar and now dominates** (~13–15 of ~25 ns/pt in the blocked kernel). Until it is vectorized, the expected end-to-end speedup is only ~1.2×.
 3. **The Hilbert stage is still scalar.** It has 8 dependent table lookups per point.
-4. **Only NEON_BF16 is tested on this Mac** (D15). AVX2, AVX-512 and SVE are untested.
-5. **The non-Apple trig path is unverified** (D8). The x86 oracle must be checked again.
-6. **The baseline is a generic, shared-library Homebrew build** (D23). The current speedups are against a weaker baseline than the headline should use.
+4. **Tested targets: NEON_BF16 (macOS) and AVX2 (Linux, GCC).** AVX-512 and SVE are untested: the x86 test laptop (i7-1255U) has no AVX-512.
+5. **Parity is per platform** (see "What bit-exact means" above). Verified for Apple libm and glibc 2.39 only.
+6. **Benchmark noise is still ~10–30% run to run, even at low load** (D23). The Mac's strong-reference numbers exist (`results/2026-12-18_encode_neon_bf16_strongref.md`), and the laptop's (AVX2) 10-repetition stock and strong runs are stable (worst end-to-end CV 6.8%). `bench/run_bench.sh` now runs 10 repetitions, reports min and median, and flags runs with end-to-end CV above 10% as UNSTABLE. The Mac files are still 3-repetition runs, and there are no cloud VM numbers yet.
 7. **Single-threaded only.**
 8. **No real dataset yet.** The clustered generator is a stand-in.
 9. **The boundary generator works in lat/lng ulps, not (s, t) ulps** (D18 gap).

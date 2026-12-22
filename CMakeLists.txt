@@ -14,9 +14,23 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
 
+# Libraries built from source by tools/build_deps.sh (used where Homebrew isn't).
+if(EXISTS "${PROJECT_SOURCE_DIR}/.deps/install")
+  list(PREPEND CMAKE_PREFIX_PATH "${PROJECT_SOURCE_DIR}/.deps/install")
+endif()
+
 option(S2X_BUILD_TESTS "Build parity tests (needs s2geometry and GoogleTest)" ON)
 option(S2X_BUILD_BENCH "Build benchmarks (needs s2geometry and Google Benchmark)" ON)
 option(S2X_NATIVE "Tune for the build machine (-mcpu=native / -march=native)" ON)
+# Reference to test and benchmark against. Empty: the system s2geometry
+# (Homebrew, or the stock build in .deps/install). Set it to the prefix from
+# `tools/build_deps.sh --strong` (static, native, LTO) for the headline
+# baseline; the whole project is then built with LTO too, so the reference
+# can be inlined into the benchmark loop exactly like s2x is.
+set(S2X_REFERENCE_DIR "" CACHE PATH "Install prefix of the s2geometry to compare against")
+if(S2X_REFERENCE_DIR)
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+endif()
 
 # Bit-exactness: never let the compiler fuse a*b+c, because the reference
 # doesn't. Applied to every target in this project.
@@ -43,13 +57,28 @@ target_link_libraries(s2x PRIVATE hwy::hwy)
 # The s2geometry reference (oracle for tests, baseline for benchmarks).
 if(S2X_BUILD_TESTS OR S2X_BUILD_BENCH)
   find_package(absl REQUIRED)
-  find_path(S2_INCLUDE_DIR s2/s2cell_id.h REQUIRED)
-  find_library(S2_LIBRARY s2 REQUIRED)
   add_library(s2_reference INTERFACE)
-  target_include_directories(s2_reference INTERFACE ${S2_INCLUDE_DIR})
-  target_link_libraries(s2_reference INTERFACE ${S2_LIBRARY}
-    absl::log_internal_message absl::log_internal_check_op
-    absl::log_internal_nullguard)
+  if(S2X_REFERENCE_DIR)
+    # Static s2 pulls in OpenSSL (exact arithmetic) and Threads; its config
+    # file doesn't look them up itself.
+    if(APPLE)
+      set(OPENSSL_ROOT_DIR /opt/homebrew/opt/openssl@3)
+    endif()
+    find_package(OpenSSL REQUIRED)
+    find_package(Threads REQUIRED)
+    find_package(s2 CONFIG REQUIRED PATHS ${S2X_REFERENCE_DIR} NO_DEFAULT_PATH)
+    target_link_libraries(s2_reference INTERFACE s2::s2
+      absl::log_internal_message absl::log_internal_check_op
+      absl::log_internal_nullguard)
+    message(STATUS "s2x: reference = ${S2X_REFERENCE_DIR} (LTO on)")
+  else()
+    find_path(S2_INCLUDE_DIR s2/s2cell_id.h REQUIRED)
+    find_library(S2_LIBRARY s2 REQUIRED)
+    target_include_directories(s2_reference INTERFACE ${S2_INCLUDE_DIR})
+    target_link_libraries(s2_reference INTERFACE ${S2_LIBRARY}
+      absl::log_internal_message absl::log_internal_check_op
+      absl::log_internal_nullguard)
+  endif()
 endif()
 
 if(S2X_BUILD_TESTS)
@@ -62,6 +91,11 @@ if(S2X_BUILD_TESTS)
   include(GoogleTest)
   gtest_discover_tests(parity_test DISCOVERY_TIMEOUT 60
     PROPERTIES TIMEOUT 1800)
+
+  # Cross-platform reference check (see tools/compare_ids.py).
+  add_executable(ref_ids tools/ref_ids.cc tests/adversarial.cc)
+  target_include_directories(ref_ids PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(ref_ids PRIVATE s2x s2_reference)
 endif()
 
 if(S2X_BUILD_BENCH)
@@ -72,4 +106,17 @@ if(S2X_BUILD_BENCH)
     benchmark::benchmark)
   add_executable(profile_stages bench/profile_stages.cc)
   target_link_libraries(profile_stages PRIVATE s2_reference)
+
+  # End-to-end pipeline on a real dataset (Parquet -> encode -> sort ->
+  # group-by -> radius join). Optional: needs Apache Arrow + Parquet C++.
+  find_package(Arrow CONFIG QUIET)
+  find_package(Parquet CONFIG QUIET)
+  if(Arrow_FOUND AND Parquet_FOUND)
+    add_executable(pipeline bench/pipeline.cc)
+    set_target_properties(pipeline PROPERTIES CXX_STANDARD 20)  # Arrow needs it
+    target_link_libraries(pipeline PRIVATE s2x s2_reference
+      Parquet::parquet_shared Arrow::arrow_shared)
+  else()
+    message(STATUS "s2x: Arrow/Parquet not found, skipping the pipeline benchmark")
+  endif()
 endif()
